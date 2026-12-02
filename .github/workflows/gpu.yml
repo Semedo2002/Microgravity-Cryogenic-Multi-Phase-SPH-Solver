@@ -1,0 +1,117 @@
+name: GPU
+
+# Runs the CUDA backend tests on real hardware: a self-hosted runner with an
+# NVIDIA GPU (the maintainer's WSL machine). The hosted runners in ci.yml have
+# no GPU, so there the CUDA backend is only compiled.
+#
+# Security: this workflow never runs for pull requests. A self-hosted runner on
+# a public repository would otherwise execute code from any fork on the
+# maintainer's machine. It runs only for commits already on main and for manual
+# runs (workflow_dispatch needs write access to the repository).
+#
+# Runner setup: docs/gpu-runner.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cuda:
+    name: CUDA backend - build and test on GPU
+    # Forks that enable Actions have no such runner; skip instead of queueing forever.
+    if: github.repository == 'Semedo2002/Microgravity-Cryogenic-Multi-Phase-SPH-Solver'
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 180
+    env:
+      # Overridable with repository variables (Settings > Secrets and variables > Actions > Variables).
+      CRYOSPH_ENV: ${{ vars.CRYOSPH_ENV || '~/micromamba/envs/cryosph' }}
+      CUDA_ARCH: ${{ vars.CRYOSPH_CUDA_ARCH || '61' }}
+      BUILD_DIR: ${{ vars.CRYOSPH_GPU_BUILD_DIR || '~/cryosph-ci-build/cuda' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Activate toolchain
+        run: |
+          set -euo pipefail
+          env_dir="${CRYOSPH_ENV/#\~/$HOME}"
+          build_dir="${BUILD_DIR/#\~/$HOME}"
+          test -d "$env_dir" || { echo "::error::toolchain env not found: $env_dir"; exit 1; }
+          # micromamba's shell hook does not work in non-interactive bash, so
+          # activate by hand: PATH plus the env's activation scripts (CXX, NVCC flags).
+          before=$(mktemp)
+          env -0 | sort -z > "$before"
+          export CONDA_PREFIX="$env_dir"
+          export PATH="$env_dir/bin:$PATH"
+          set +u  # the activation scripts read unset variables
+          for f in "$env_dir"/etc/conda/activate.d/*.sh; do [ -e "$f" ] && . "$f"; done
+          set -u
+          # Pass on everything the activation set (CXX, LDFLAGS with the env's
+          # rpath-link, NVCC flags, ...). Without LDFLAGS the tests link against
+          # the system libstdc++, which is older than the env's libgtest needs.
+          env -0 | sort -z | comm -z -13 "$before" - | grep -zv '^PATH=' \
+            | while IFS= read -r -d '' kv; do
+                case "$kv" in *$'\n'*) ;; *) printf '%s\n' "$kv" ;; esac
+              done >> "$GITHUB_ENV"
+          echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+          echo "$env_dir/bin" >> "$GITHUB_PATH"
+          # CMake reads LDFLAGS/CXXFLAGS only when a build tree is first
+          # configured; start over if the cached flags differ from the env's.
+          cache="$build_dir/CMakeCache.txt"
+          if [ -f "$cache" ] && ! grep -qF "CMAKE_EXE_LINKER_FLAGS:STRING=${LDFLAGS:-}" "$cache"; then
+            echo "Linker flags changed; removing the stale build tree"
+            rm -rf "$build_dir"
+          fi
+
+      - name: Check GPU and disk
+        run: |
+          set -euo pipefail
+          # WSL puts nvidia-smi in /usr/lib/wsl/lib.
+          PATH="$PATH:/usr/lib/wsl/lib" nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
+          nvcc --version | tail -n 2
+          df -h "$HOME" | tail -n 1
+          avail_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+          if [ "$avail_kb" -lt 2097152 ]; then
+            echo "::error::less than 2 GB free on the runner's disk"; exit 1
+          fi
+
+      - name: Configure
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCRYOSPH_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
+                -DCRYOSPH_FETCH_DEPENDENCIES=OFF
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" -j "$(nproc)"
+
+      - name: Confirm the CUDA backend runs on the GPU
+        run: |
+          set -euo pipefail
+          out=$("$BUILD_DIR/cryosph_perf" --dx 0.02 --steps 3 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # The CUDA build prints "... benchmark on <GPU name> (sm_XY)"; the CPU build does not name an sm_ arch.
+          echo "$out" | grep -E 'benchmark on .*\(sm_[0-9]+\)' \
+            || { echo "::error::benchmark did not report a CUDA device"; exit 1; }
+
+      - name: C++ tests
+        run: ctest --test-dir "$BUILD_DIR" --output-on-failure --timeout 1800
+
+      - name: Python tests
+        run: |
+          if python3 -c "import pytest, numpy" 2>/dev/null; then
+            PYTHONPATH="$BUILD_DIR/python" python3 -m pytest tests/python -q
+          else
+            echo "::warning::pytest/numpy not installed in the toolchain env; Python tests skipped"
+          fi
